@@ -3,12 +3,12 @@ project:
   title:        "Bezier Curve VGA Rasterizer"
   author:       "Henry Huu Nguyen"
   discord:      "nightw4tch"
-  description:  "Quadratic bezier curve rasterizer outputting to 640x480 VGA via a 160x120 packed framebuffer"
+  description:  "Quadratic bezier curve rasterizer on 640x480 VGA, re-renders per scanline with no framebuffer"
   language:     "Verilog"
   clock_hz:     25000000   # 25 MHz VGA pixel clock
 
   # How many tiles your design occupies? A single tile is about 167x108 uM.
-  tiles: "1x1"
+  tiles: "2x1"
 
   # Your top module name must start with "tt_um_". Make it unique by including your github username:
   top_module: "tt_um_bezier_vga"
@@ -47,7 +47,7 @@ pinout:
   uio[1]: "Load Y (rising edge latches ui_in[6:0] as Y coord)"
   uio[2]: "Add point (rising edge commits staged X,Y as bezier control point)"
   uio[3]: "Submit (rising edge rasterizes current 3 control points)"
-  uio[4]: "Clear (rising edge wipes framebuffer)"
+  uio[4]: "Clear (rising edge deactivates curve, blanks screen)"
   uio[5]: ""
   uio[6]: ""
   uio[7]: ""

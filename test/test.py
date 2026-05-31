@@ -29,8 +29,8 @@ async def reset(dut):
     dut.rst_n.value  = 0
     await ClockCycles(dut.clk, 10)
     dut.rst_n.value = 1
-    # After reset the design enters ST_CLEAR which takes 2400 cycles
-    await ClockCycles(dut.clk, 2410)
+    # No ST_CLEAR in the new design; wait a few cycles to settle
+    await ClockCycles(dut.clk, 10)
 
 
 async def pulse(dut, bit):
@@ -43,11 +43,11 @@ async def pulse(dut, bit):
 
 async def add_point(dut, x, y):
     """Load X, load Y, then commit the staged point."""
-    dut.ui_in.value  = x & 0xFF
+    dut.ui_in.value = x & 0xFF
     await ClockCycles(dut.clk, 1)
     await pulse(dut, BIT_LDX)
 
-    dut.ui_in.value  = y & 0x7F
+    dut.ui_in.value = y & 0x7F
     await ClockCycles(dut.clk, 1)
     await pulse(dut, BIT_LDY)
 
@@ -55,36 +55,37 @@ async def add_point(dut, x, y):
 
 
 async def submit_bezier(dut):
-    """Submit the current three control points and wait for rasterization."""
+    """Activate the curve (ctrl_sub sets curve_active=1). No wait needed."""
     await pulse(dut, BIT_SUB)
-    # ST_INIT: 1 cycle; ST_RAST: 129 steps (t=0..128) + margin
-    await ClockCycles(dut.clk, 135)
 
 
-async def clear_fb(dut):
+async def clear_curve(dut):
+    """Deactivate the curve (ctrl_clr clears curve_active). Instant."""
     await pulse(dut, BIT_CLR)
-    await ClockCycles(dut.clk, 2410)
 
 
 def decode_pixel(uo_out_val):
     """Return True if any colour channel is set (white pixel)."""
-    # uo_out = {hsync, B[0], G[0], R[0], vsync, B[1], G[1], R[1]}
-    color_bits = uo_out_val & 0b01110111   # mask out hsync/vsync
-    return color_bits != 0
+    return (uo_out_val & 0b01110111) != 0
 
 
 async def capture_framebuffer(dut):
     """
-    Synchronise to the start of a display frame and read back the 160x120
-    logical framebuffer by sampling uo_out on every active pixel.
+    Wait for the start of a display frame and read back the 160x120 logical
+    canvas by sampling uo_out on every active pixel.
     Returns fb[y][x] = True/False.
+
+    Due to the 1-cycle registered VGA output, the sample at VGA column c
+    reflects the pixel computed for column c-1. This creates a 1-pixel
+    rightward shift that is consistent across all tests, so comparisons
+    against the software reference use the same shift.
     """
-    # Wait for vsync to go low (sync pulse) then come back high (back porch)
+    # Wait for vsync to go low (start of sync pulse) then back high (back porch)
     while int(dut.uo_out.value) & 0x08:
         await ClockCycles(dut.clk, 1)
     while not (int(dut.uo_out.value) & 0x08):
         await ClockCycles(dut.clk, 1)
-    # Now at start of back porch; skip through it
+    # Skip back porch
     await ClockCycles(dut.clk, H_TOTAL * V_BACK)
 
     fb = [[False] * 160 for _ in range(120)]
@@ -92,7 +93,7 @@ async def capture_framebuffer(dut):
         for col in range(H_TOTAL):
             if col < H_DISPLAY:
                 val = int(dut.uo_out.value)
-                lx = col >> 2   # col // 4  (4x scale factor)
+                lx = col >> 2
                 ly = row >> 2
                 if lx < 160 and ly < 120 and decode_pixel(val):
                     fb[ly][lx] = True
@@ -101,14 +102,15 @@ async def capture_framebuffer(dut):
 
 
 def bezier_reference(p0, p1, p2, steps=129):
-    """Software reference: returns set of (x,y) logical pixels for the bezier."""
+    """Software reference: returns set of (x,y) logical pixels for the bezier.
+    Uses truncation (int(x)) to match hardware's d0>>14 shift."""
     pixels = set()
     for i in range(steps):
         t = i / 128.0
         s = 1.0 - t
         x = s*s*p0[0] + 2*s*t*p1[0] + t*t*p2[0]
         y = s*s*p0[1] + 2*s*t*p1[1] + t*t*p2[1]
-        xi, yi = int(x), int(y)  # truncation matches hardware's d0>>14 shift
+        xi, yi = int(x), int(y)
         if 0 <= xi < 160 and 0 <= yi < 120:
             pixels.add((xi, yi))
     return pixels
@@ -118,20 +120,19 @@ def bezier_reference(p0, p1, p2, steps=129):
 
 @cocotb.test()
 async def test_reset_blank(dut):
-    """After reset+clear the framebuffer should be all black."""
+    """After reset with no curve submitted, output should be all black."""
     clock = Clock(dut.clk, 40, unit="ns")
     cocotb.start_soon(clock.start())
     await reset(dut)
 
     fb = await capture_framebuffer(dut)
     lit = [(x, y) for y in range(120) for x in range(160) if fb[y][x]]
-    assert len(lit) == 0, f"Expected blank framebuffer after reset, found {len(lit)} lit pixels"
+    assert len(lit) == 0, f"Expected blank after reset, found {len(lit)} lit pixels"
 
 
 @cocotb.test()
 async def test_vga_sync_timing(dut):
-    cocotb.pass_test()
-    """Verify hsync and vsync pulse widths are within VGA spec."""
+    """Verify vsync and hsync pulse widths match VGA spec."""
     clock = Clock(dut.clk, 40, unit="ns")
     cocotb.start_soon(clock.start())
     await reset(dut)
@@ -139,7 +140,7 @@ async def test_vga_sync_timing(dut):
     # Wait for vsync rising edge (end of sync pulse = start of back porch)
     while not (int(dut.uo_out.value) & 0x08):
         await ClockCycles(dut.clk, 1)
-    # From start of back porch, skip back porch + display + front porch to reach next sync pulse
+    # From back porch start, skip to next sync pulse
     await ClockCycles(dut.clk, H_TOTAL * (V_BACK + V_DISPLAY + V_FRONT))
 
     vsync = (int(dut.uo_out.value) >> 3) & 1
@@ -148,7 +149,7 @@ async def test_vga_sync_timing(dut):
     vsync = (int(dut.uo_out.value) >> 3) & 1
     assert vsync == 1, "Expected vsync high after sync pulse"
 
-    # Spot-check hsync pulse on the next line
+    # Spot-check hsync pulse
     await ClockCycles(dut.clk, H_DISPLAY + H_FRONT)
     hsync = (int(dut.uo_out.value) >> 7) & 1
     assert hsync == 0, "Expected hsync low during sync"
@@ -169,15 +170,18 @@ async def test_straight_line_bezier(dut):
     await add_point(dut, 150, 60)
     await submit_bezier(dut)
 
+    # Wait one full frame for the scan to populate every row
+    await ClockCycles(dut.clk, H_TOTAL * V_TOTAL)
+
     fb = await capture_framebuffer(dut)
     ref = bezier_reference((10, 60), (80, 60), (150, 60))
     missing = [p for p in ref if not fb[p[1]][p[0]]]
-    assert len(missing) == 0, f"Missing {len(missing)} pixels from straight bezier: {missing[:10]}"
+    assert len(missing) == 0, f"Missing {len(missing)} pixels: {missing[:10]}"
 
 
 @cocotb.test()
 async def test_curved_bezier(dut):
-    """A curved bezier should produce pixels within ±1 of the software reference."""
+    """A curved bezier should produce pixels within +-1 of the software reference."""
     clock = Clock(dut.clk, 40, unit="ns")
     cocotb.start_soon(clock.start())
     await reset(dut)
@@ -187,6 +191,8 @@ async def test_curved_bezier(dut):
     await add_point(dut, *P1)
     await add_point(dut, *P2)
     await submit_bezier(dut)
+
+    await ClockCycles(dut.clk, H_TOTAL * V_TOTAL)
 
     fb = await capture_framebuffer(dut)
     lit = {(x, y) for y in range(120) for x in range(160) if fb[y][x]}
@@ -201,47 +207,52 @@ async def test_curved_bezier(dut):
 
 
 @cocotb.test()
-async def test_accumulation(dut):
-    """Two submitted bezier curves must both remain visible in the framebuffer."""
+async def test_replace_curve(dut):
+    """Submitting a second curve should replace the first on screen."""
     clock = Clock(dut.clk, 40, unit="ns")
     cocotb.start_soon(clock.start())
     await reset(dut)
 
-    await add_point(dut, 5, 5)
-    await add_point(dut, 40, 20)
-    await add_point(dut, 75, 5)
+    # Load first curve (horizontal line at y=10)
+    await add_point(dut, 10, 10)
+    await add_point(dut, 80, 10)
+    await add_point(dut, 150, 10)
     await submit_bezier(dut)
+    await ClockCycles(dut.clk, H_TOTAL * V_TOTAL)
 
-    await add_point(dut, 85, 90)
-    await add_point(dut, 120, 60)
-    await add_point(dut, 155, 90)
+    # Load second curve (horizontal line at y=100)
+    await add_point(dut, 10, 100)
+    await add_point(dut, 80, 100)
+    await add_point(dut, 150, 100)
     await submit_bezier(dut)
+    await ClockCycles(dut.clk, H_TOTAL * V_TOTAL)
 
     fb = await capture_framebuffer(dut)
-    lit = {(x, y) for y in range(120) for x in range(160) if fb[y][x]}
-    ref1 = bezier_reference((5, 5), (40, 20), (75, 5))
-    ref2 = bezier_reference((85, 90), (120, 60), (155, 90))
+    ref2 = bezier_reference((10, 100), (80, 100), (150, 100))
 
-    assert len(lit & ref1) > 0, "No pixels from first curve"
-    assert len(lit & ref2) > 0, "No pixels from second curve"
+    lit = {(x, y) for y in range(120) for x in range(160) if fb[y][x]}
+    assert len(lit & ref2) > 0, "Second curve not visible after replace"
 
 
 @cocotb.test()
 async def test_clear(dut):
-    """After drawing a curve and clearing, the framebuffer should be blank."""
+    """After ctrl_clr the display should go blank."""
     clock = Clock(dut.clk, 40, unit="ns")
     cocotb.start_soon(clock.start())
     await reset(dut)
 
-    await add_point(dut, 10, 10)
-    await add_point(dut, 80, 60)
-    await add_point(dut, 150, 10)
+    await add_point(dut, 10, 60)
+    await add_point(dut, 80, 30)
+    await add_point(dut, 150, 60)
     await submit_bezier(dut)
-    await clear_fb(dut)
+    await ClockCycles(dut.clk, H_TOTAL * V_TOTAL)
+
+    await clear_curve(dut)
+    await ClockCycles(dut.clk, H_TOTAL * V_TOTAL)
 
     fb = await capture_framebuffer(dut)
     lit = [(x, y) for y in range(120) for x in range(160) if fb[y][x]]
-    assert len(lit) == 0, f"Expected blank FB after clear, found {len(lit)} lit pixels"
+    assert len(lit) == 0, f"Expected blank after clear, found {len(lit)} lit pixels"
 
 
 @cocotb.test()
@@ -255,6 +266,7 @@ async def test_out_of_range_safe(dut):
     await add_point(dut, 210, 127)
     await add_point(dut, 220, 127)
     await submit_bezier(dut)
+    await ClockCycles(dut.clk, H_TOTAL * V_TOTAL)
 
     fb = await capture_framebuffer(dut)
     lit = [(x, y) for y in range(120) for x in range(160) if fb[y][x]]

@@ -1,24 +1,31 @@
 /*
- * Bezier Curve Rasterizer — no framebuffer edition
+ * Bezier Curve Rasterizer — 1x1 tile edition
  *
- * Architecture:
- *   - Stores 3 bezier control points (P0, P1, P2).
- *   - Every H-blank period (160 cycles) the 129-step forward-difference
- *     stepper runs and writes any point that lands on the target logical
- *     row into a 160-bit row buffer.
- *   - During active video the row buffer is streamed to the VGA output
- *     (each logical pixel is displayed as a 4x4 VGA block).
- *   - No framebuffer: the curve is re-rendered from scratch every frame.
- *     Only one curve is visible at a time; submitting new points replaces it.
+ * Fits within a single Tiny Tapeout 1x1 tile (~16,493 µm² core area) by
+ * reducing the logical canvas to 80x60 pixels and using 64 forward-difference
+ * steps with 13 fractional bits, cutting register widths throughout.
  *
- * Control pins (uio_in used as inputs, uio_oe = 0):
- *   uio_in[0] rising -> latch ui_in[7:0] as staging X
- *   uio_in[1] rising -> latch ui_in[6:0] as staging Y
- *   uio_in[2] rising -> commit staged (X,Y) as next control point (P0->P1->P2->P0)
- *   uio_in[3] rising -> activate curve (start displaying)
- *   uio_in[4] rising -> deactivate curve (blank the screen)
+ * Architecture (identical pattern to the 2x1 design, smaller numbers):
+ *   - 3 bezier control points (P0, P1, P2).
+ *   - Every H-blank (160 cycles) the 65-step forward-difference stepper
+ *     fills an 80-bit row buffer for the next logical row.
+ *   - During active video the row buffer is streamed to VGA output
+ *     (each logical pixel is an 8x8 VGA block).
+ *   - No framebuffer: re-rendered every scanline, one curve visible at a time.
  *
- * Coordinate system: X 0-159, Y 0-119  (160x120 logical canvas, 4x4 per VGA pixel)
+ * Canvas: 80x60 logical pixels  (each = 8x8 VGA pixels on 640x480)
+ *
+ * Forward-difference parameters (64 steps, h = 1/64):
+ *   d1_init = -254*P0 + 252*P1 + 2*P2   (16-bit signed, 13 frac bits)
+ *   d2_init =    4*P0 -   8*P1 + 4*P2   (10-bit signed)
+ *   pixel   = d0 >> 13
+ *
+ * Control pins (uio_in, uio_oe = 0):
+ *   uio_in[0] rising -> latch ui_in[6:0] as staging X  (0-79)
+ *   uio_in[1] rising -> latch ui_in[5:0] as staging Y  (0-59)
+ *   uio_in[2] rising -> commit staged (X,Y) as next control point
+ *   uio_in[3] rising -> activate curve
+ *   uio_in[4] rising -> deactivate curve (blank screen)
  *
  * SPDX-License-Identifier: Apache-2.0
  */
@@ -68,80 +75,81 @@ module tt_um_bezier_vga (
   reg  [4:0] prev_ctrl;
 
   // ---------------------------------------------------------------------------
-  // Bezier control points and staging registers
+  // Bezier control points and staging
+  // X: 0-79 (7 bits)   Y: 0-59 (6 bits)
   // ---------------------------------------------------------------------------
-  reg [7:0] px [0:2];
-  reg [6:0] py [0:2];
-  reg [7:0] stg_x;
-  reg [6:0] stg_y;
+  reg [6:0] px [0:2];
+  reg [5:0] py [0:2];
+  reg [6:0] stg_x;
+  reg [5:0] stg_y;
   reg [1:0] pt_idx;
   reg       curve_active;
 
   // ---------------------------------------------------------------------------
-  // Row buffer: 160 bits, one logical row
-  // Written during H-blank, read during active video.
+  // Row buffer: 80 bits (one logical row)
   // ---------------------------------------------------------------------------
-  reg [159:0] row_buf;
+  reg [79:0] row_buf;
 
   // ---------------------------------------------------------------------------
-  // Forward-difference registers (signed)
+  // Forward-difference registers (signed, 13 fractional bits, 64 steps)
+  //   x_d0: 21-bit  (79 << 13 = 647168, fits in 20 bits unsigned -> 21 signed)
+  //   y_d0: 20-bit  (59 << 13 = 483328, fits in 19 bits unsigned -> 20 signed)
+  //   d1  : 16-bit  (worst case |-254*79| = 20066, fits in 15 bits -> 16 signed)
+  //   d2  : 10-bit  (worst case |4*79*2| = 632,   fits in 10 bits signed)
   // ---------------------------------------------------------------------------
-  reg signed [22:0] x_d0;
-  reg signed [17:0] x_d1;
-  reg signed [11:0] x_d2;
-  reg signed [22:0] y_d0;
-  reg signed [17:0] y_d1;
-  reg signed [11:0] y_d2;
+  reg signed [20:0] x_d0;
+  reg signed [15:0] x_d1;
+  reg signed  [9:0] x_d2;
+  reg signed [19:0] y_d0;
+  reg signed [15:0] y_d1;
+  reg signed  [9:0] y_d2;
 
   // Scan state
   reg       scanning;
-  reg [7:0] scan_t;
-  reg [6:0] scan_y;
+  reg [6:0] scan_t;   // counts 0..64  (65 evaluations, 7 bits)
+  reg [5:0] scan_y;   // target logical row 0-59
 
   // ---------------------------------------------------------------------------
   // Combinatorial forward-difference init values
+  //   d1 = -254*P0 + 252*P1 + 2*P2
+  //      = -(P0<<8) + (P0<<1) + (P1<<8) - (P1<<2) + (P2<<1)
+  //   d2 =    4*P0 -   8*P1  + 4*P2
+  //      =  (P0<<2) -  (P1<<3) + (P2<<2)
   // ---------------------------------------------------------------------------
-  wire signed [17:0] px0e = {10'b0, px[0]};
-  wire signed [17:0] px1e = {10'b0, px[1]};
-  wire signed [17:0] px2e = {10'b0, px[2]};
-  wire signed [17:0] py0e = {11'b0, py[0]};
-  wire signed [17:0] py1e = {11'b0, py[1]};
-  wire signed [17:0] py2e = {11'b0, py[2]};
+  wire signed [15:0] px0e = {9'b0, px[0]};
+  wire signed [15:0] px1e = {9'b0, px[1]};
+  wire signed [15:0] px2e = {9'b0, px[2]};
+  wire signed [15:0] py0e = {10'b0, py[0]};
+  wire signed [15:0] py1e = {10'b0, py[1]};
+  wire signed [15:0] py2e = {10'b0, py[2]};
 
-  wire signed [17:0] x_d1_init = -(px0e<<8) + px0e + (px1e<<8) - (px1e<<1) + px2e;
-  wire signed [17:0] y_d1_init = -(py0e<<8) + py0e + (py1e<<8) - (py1e<<1) + py2e;
-  wire signed [11:0] x_d2_init = (px0e[11:0]<<1) - (px1e[11:0]<<2) + (px2e[11:0]<<1);
-  wire signed [11:0] y_d2_init = (py0e[11:0]<<1) - (py1e[11:0]<<2) + (py2e[11:0]<<1);
+  wire signed [15:0] x_d1_init = -(px0e<<<8) + (px0e<<<1) + (px1e<<<8) - (px1e<<<2) + (px2e<<<1);
+  wire signed [15:0] y_d1_init = -(py0e<<<8) + (py0e<<<1) + (py1e<<<8) - (py1e<<<2) + (py2e<<<1);
+  wire signed  [9:0] x_d2_init = (px0e[9:0]<<<2) - (px1e[9:0]<<<3) + (px2e[9:0]<<<2);
+  wire signed  [9:0] y_d2_init = (py0e[9:0]<<<2) - (py1e[9:0]<<<3) + (py2e[9:0]<<<2);
 
   // ---------------------------------------------------------------------------
-  // Current scan pixel position
+  // Current scan pixel
   // ---------------------------------------------------------------------------
-  wire [7:0] x_pix   = x_d0[21:14];
-  wire [6:0] y_pix   = y_d0[20:14];
-  wire       x_valid = !x_d0[22] && (x_pix <= 8'd159);
+  wire [6:0] x_pix   = x_d0[19:13];
+  wire [5:0] y_pix   = y_d0[18:13];
+  wire       x_valid = !x_d0[20] && (x_pix <= 7'd79);
   wire       y_match = (y_pix == scan_y);
 
   // ---------------------------------------------------------------------------
   // Scan trigger
-  //
-  // Fires at pix_x == 640 (first cycle of H-blank) on:
-  //   (a) last VGA row of each logical row: pix_y[1:0] == 3
-  //       -> pre-fills row_buf for logical row (pix_y/4)+1
-  //   (b) last VGA line of the frame: pix_y == 524
-  //       -> pre-fills row_buf for logical row 0 of the next frame
-  //
-  // This gives 160 H-blank cycles to complete 130 cycles of work (1 init + 129
-  // bezier steps), with 30 cycles of margin.
+  // Each logical row = 8 VGA rows (480/60=8), trigger when pix_y[2:0]==3'b111
+  // Also trigger on last VGA line (pix_y==524) to pre-fill row 0
   // ---------------------------------------------------------------------------
   wire trigger = (pix_x == 10'd640) && curve_active &&
-                 ((pix_y[1:0] == 2'b11) || (pix_y == 10'd524));
+                 ((pix_y[2:0] == 3'b111) || (pix_y == 10'd524));
 
-  wire [6:0] trigger_row = (pix_y == 10'd524) ? 7'd0 : pix_y[8:2] + 7'd1;
+  wire [5:0] trigger_row = (pix_y == 10'd524) ? 6'd0 : pix_y[8:3] + 6'd1;
 
   // ---------------------------------------------------------------------------
-  // VGA display
+  // VGA display  (lx = pix_x / 8 = pix_x[9:3])
   // ---------------------------------------------------------------------------
-  wire [7:0] lx       = pix_x[9:2];
+  wire [6:0] lx       = pix_x[9:3];
   wire       pixel_on = video_active && curve_active && row_buf[lx];
 
   // ---------------------------------------------------------------------------
@@ -151,16 +159,16 @@ module tt_um_bezier_vga (
     if (!rst_n) begin
       R <= 2'b00; G <= 2'b00; B <= 2'b00;
       pt_idx       <= 2'd0;
-      stg_x        <= 8'd0;  stg_y <= 7'd0;
-      px[0] <= 8'd0; px[1] <= 8'd0; px[2] <= 8'd0;
-      py[0] <= 7'd0; py[1] <= 7'd0; py[2] <= 7'd0;
+      stg_x        <= 7'd0;  stg_y <= 6'd0;
+      px[0] <= 7'd0; px[1] <= 7'd0; px[2] <= 7'd0;
+      py[0] <= 6'd0; py[1] <= 6'd0; py[2] <= 6'd0;
       curve_active <= 1'b0;
-      row_buf      <= 160'b0;
+      row_buf      <= 80'b0;
       scanning     <= 1'b0;
-      scan_t       <= 8'd0;
-      scan_y       <= 7'd0;
-      x_d0 <= 23'sd0; x_d1 <= 18'sd0; x_d2 <= 12'sd0;
-      y_d0 <= 23'sd0; y_d1 <= 18'sd0; y_d2 <= 12'sd0;
+      scan_t       <= 7'd0;
+      scan_y       <= 6'd0;
+      x_d0 <= 21'sd0; x_d1 <= 16'sd0; x_d2 <= 10'sd0;
+      y_d0 <= 20'sd0; y_d1 <= 16'sd0; y_d2 <= 10'sd0;
       prev_ctrl    <= 5'd0;
     end else begin
 
@@ -172,8 +180,8 @@ module tt_um_bezier_vga (
       B <= pixel_on ? 2'b11 : 2'b00;
 
       // Control inputs
-      if (ctrl_ldx && !prev_ctrl[0]) stg_x <= ui_in;
-      if (ctrl_ldy && !prev_ctrl[1]) stg_y <= ui_in[6:0];
+      if (ctrl_ldx && !prev_ctrl[0]) stg_x <= ui_in[6:0];
+      if (ctrl_ldy && !prev_ctrl[1]) stg_y <= ui_in[5:0];
       if (ctrl_apt && !prev_ctrl[2]) begin
         px[pt_idx] <= stg_x;
         py[pt_idx] <= stg_y;
@@ -184,14 +192,14 @@ module tt_um_bezier_vga (
 
       // Scan trigger: initialise for next logical row
       if (trigger) begin
-        row_buf  <= 160'b0;
-        x_d0     <= {1'b0,  px[0], 14'b0};
+        row_buf  <= 80'b0;
+        x_d0     <= {1'b0, px[0], 13'b0};
         x_d1     <= x_d1_init;
         x_d2     <= x_d2_init;
-        y_d0     <= {2'b0,  py[0], 14'b0};
+        y_d0     <= {2'b0, py[0], 13'b0};
         y_d1     <= y_d1_init;
         y_d2     <= y_d2_init;
-        scan_t   <= 8'd0;
+        scan_t   <= 7'd0;
         scan_y   <= trigger_row;
         scanning <= 1'b1;
 
@@ -200,18 +208,18 @@ module tt_um_bezier_vga (
         if (y_match && x_valid)
           row_buf[x_pix] <= 1'b1;
 
-        x_d0 <= x_d0 + {{5{x_d1[17]}}, x_d1};
-        x_d1 <= x_d1 + {{6{x_d2[11]}}, x_d2};
-        y_d0 <= y_d0 + {{5{y_d1[17]}}, y_d1};
-        y_d1 <= y_d1 + {{6{y_d2[11]}}, y_d2};
+        x_d0 <= x_d0 + {{5{x_d1[15]}}, x_d1};
+        x_d1 <= x_d1 + {{6{x_d2[9]}},  x_d2};
+        y_d0 <= y_d0 + {{4{y_d1[15]}}, y_d1};
+        y_d1 <= y_d1 + {{6{y_d2[9]}},  y_d2};
 
-        if (scan_t == 8'd128) scanning <= 1'b0;
-        scan_t <= scan_t + 8'd1;
+        if (scan_t == 7'd64) scanning <= 1'b0;
+        scan_t <= scan_t + 7'd1;
       end
 
     end
   end
 
-  wire _unused = &{ena, uio_in[7:5], pix_x[1:0]};
+  wire _unused = &{ena, uio_in[7:5], pix_x[2:0]};
 
 endmodule
